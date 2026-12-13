@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.0] - 2026-12-13
+
+### Added
+- Epic Games Launcher v2 (`eglv2`) scanner reading `installations.jsonl`, `catalog-cache.json`, and `disk-size-cache.json`.
+- Emulator-configured ROM directory scanning for PCSX2 (`PCSX2.ini`), DuckStation (`settings.ini`), and Dolphin (`Dolphin.ini`), including Windows Shell Folder (`OneDrive\Documents`) discovery and recursive ROM scanning.
+- Clean solid Tailwind Blue placeholder covers with rounded corners, Phosphor icon medallion, and game/emulator titles.
+
+### Changed
+- Replaced the animated WGPU cosmic dust shader with a lightweight static Midnight Velvet + Blue mesh gradient rendered directly in `egui`, eliminating continuous idle repaints.
+
+### Removed
+- Removed unused `src/metadata/` (RAWG, SteamGridDB, Steam Store) and `src/config.rs` data layer along with unused `SystemRequirements` / `Game.metadata` fields.
+
 ## [0.1.0] - 2026-10-30
 
 ### Added

@@ -4,8 +4,6 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod artwork;
-pub mod config;
-pub mod metadata;
 mod models;
 mod scanners;
 mod ui;

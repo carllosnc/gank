@@ -1,16 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SystemRequirements {
-    pub os: Option<String>,
-    pub processor: Option<String>,
-    pub memory: Option<String>,
-    pub graphics: Option<String>,
-    pub storage: Option<String>,
-    pub directx: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
     Steam,
@@ -54,7 +44,6 @@ pub struct Game {
     pub install_size: Option<u64>,
     pub last_played: Option<u64>,
     pub version: Option<String>,
-    pub metadata: Option<crate::metadata::GameMetadata>,
 }
 
 impl Game {
@@ -76,7 +65,6 @@ impl Game {
             install_size: None,
             last_played: None,
             version: None,
-            metadata: None,
         }
     }
 

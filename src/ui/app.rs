@@ -88,6 +88,182 @@ pub fn set_window_titlebar_black(title: &str) {
     }
 }
 
+fn build_mesh_gradient(rect: egui::Rect) -> egui::Mesh {
+    const COLS: usize = 14;
+    const ROWS: usize = 10;
+
+    fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    }
+
+    let col_base = [0.008, 0.014, 0.030];
+    let col_sapphire = [0.024, 0.070, 0.175];
+    let col_cobalt = [0.032, 0.095, 0.220];
+    let col_ocean = [0.016, 0.072, 0.140];
+    let col_indigo = [0.035, 0.055, 0.165];
+    let col_royal = [0.020, 0.060, 0.150];
+
+    let c1 = (0.28 + 0.30 * 0.3_f32.sin(), 0.32 + 0.25 * 1.2_f32.cos());
+    let c2 = (0.75 + 0.25 * 2.1_f32.cos(), 0.28 + 0.28 * 0.8_f32.sin());
+    let c3 = (0.32 + 0.28 * 3.4_f32.cos(), 0.78 + 0.22 * 2.6_f32.sin());
+    let c4 = (0.78 + 0.24 * 4.3_f32.sin(), 0.72 + 0.26 * 3.2_f32.cos());
+    let c5 = (0.50 + 0.22 * 1.7_f32.sin(), 0.50 + 0.22 * 5.0_f32.cos());
+
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve((COLS + 1) * (ROWS + 1));
+    mesh.indices.reserve(COLS * ROWS * 6);
+
+    for r in 0..=ROWS {
+        let v = r as f32 / ROWS as f32;
+        let y = rect.min.y + v * rect.height();
+        for c in 0..=COLS {
+            let u = c as f32 / COLS as f32;
+            let x = rect.min.x + u * rect.width();
+
+            // Organic domain warp matching the original mesh gradient
+            let qx = u + (v * 2.8).sin() * 0.26 + (u * 2.2).cos() * 0.16;
+            let qy = v + (u * 2.5).cos() * 0.26 + (v * 2.4).sin() * 0.16;
+            let px = qx + (qy * 3.2).sin() * 0.12;
+            let py = qy + (qx * 3.0).cos() * 0.12;
+
+            let dist = |cx: f32, cy: f32| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+
+            let b1 = smoothstep(0.95, 0.08, dist(c1.0, c1.1));
+            let b2 = smoothstep(0.90, 0.08, dist(c2.0, c2.1));
+            let b3 = smoothstep(0.85, 0.08, dist(c3.0, c3.1));
+            let b4 = smoothstep(0.92, 0.08, dist(c4.0, c4.1));
+            let b5 = smoothstep(0.80, 0.08, dist(c5.0, c5.1));
+
+            let mut bg = col_base;
+            bg = mix3(bg, col_sapphire, b1 * 0.65);
+            bg = mix3(bg, col_cobalt, b2 * 0.60);
+            bg = mix3(bg, col_ocean, b3 * 0.55);
+            bg = mix3(bg, col_indigo, b4 * 0.55);
+            bg = mix3(bg, col_royal, b5 * 0.60);
+
+            let wave = (px * 3.5 + py * 3.0).sin() * (py * 2.8).cos();
+            let wave_mul = 0.80 + 0.25 * (wave * 0.5 + 0.5);
+
+            let center_dist = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+            let vignette = 0.72 + 0.28 * smoothstep(1.15, 0.25, center_dist);
+
+            let to_u8 = |val: f32| -> u8 {
+                let srgb = (val * wave_mul * vignette).clamp(0.0, 1.0);
+                (srgb * 255.0).round() as u8
+            };
+
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color: egui::Color32::from_rgb(to_u8(bg[0]), to_u8(bg[1]), to_u8(bg[2])),
+            });
+        }
+    }
+
+    let stride = COLS + 1;
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let i0 = (r * stride + c) as u32;
+            let i1 = i0 + 1;
+            let i2 = ((r + 1) * stride + c) as u32;
+            let i3 = i2 + 1;
+            mesh.indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+        }
+    }
+
+    mesh
+}
+
+fn paint_placeholder_cover(painter: &egui::Painter, rect: egui::Rect, game: &Game, alpha_t: f32) {
+    let rounding = egui::Rounding::same(8.0);
+    let alpha_u8 = (255.0 * alpha_t) as u8;
+
+    // Solid Tailwind Blue background (no borders)
+    let bg_col = egui::Color32::from_rgba_unmultiplied(29, 78, 216, alpha_u8);
+    painter.rect_filled(rect, rounding, bg_col);
+
+    let is_emulator_app = game.id.starts_with("emu_");
+    let is_rom = game.id.starts_with("rom_");
+
+    // Centerpiece medallion + Phosphor icon
+    let icon_center = egui::pos2(rect.center().x, rect.min.y + rect.height() * 0.40);
+    let medallion_r = (rect.width() * 0.17).clamp(24.0, 34.0);
+    painter.circle_filled(
+        icon_center,
+        medallion_r,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * alpha_t) as u8),
+    );
+    painter.circle_stroke(
+        icon_center,
+        medallion_r,
+        egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(147, 197, 253, (48.0 * alpha_t) as u8),
+        ),
+    );
+
+    let icon_glyph = if is_rom {
+        egui_phosphor::regular::DISC
+    } else {
+        egui_phosphor::regular::GAME_CONTROLLER
+    };
+    painter.text(
+        icon_center,
+        egui::Align2::CENTER_CENTER,
+        icon_glyph,
+        egui::FontId::proportional(medallion_r * 0.92),
+        egui::Color32::from_rgba_unmultiplied(191, 219, 254, (215.0 * alpha_t) as u8),
+    );
+
+    // 6. Title + Subtitle (split "Name (Platform)" cleanly for emulators)
+    let (main_title, subtitle) = if is_emulator_app {
+        if let Some((name, sub)) = game.title.split_once('(') {
+            (
+                name.trim(),
+                Some(sub.trim_end_matches(')').trim().to_string()),
+            )
+        } else {
+            (game.title.as_str(), None)
+        }
+    } else {
+        (game.title.as_str(), game.formatted_size())
+    };
+
+    let wrap_w = (rect.width() - 28.0).max(80.0);
+    let title_galley = painter.layout(
+        main_title.to_string(),
+        egui::FontId::proportional(if is_emulator_app { 16.0 } else { 14.5 }),
+        egui::Color32::from_rgba_unmultiplied(248, 250, 252, (240.0 * alpha_t) as u8),
+        wrap_w,
+    );
+    let title_y = rect.min.y + rect.height() * 0.63;
+    let title_pos = egui::pos2(rect.center().x - title_galley.size().x * 0.5, title_y);
+    painter.galley(title_pos, title_galley.clone(), egui::Color32::WHITE);
+
+    if let Some(sub) = subtitle {
+        let sub_galley = painter.layout(
+            sub,
+            egui::FontId::proportional(11.5),
+            egui::Color32::from_rgba_unmultiplied(148, 163, 184, (210.0 * alpha_t) as u8),
+            wrap_w,
+        );
+        let sub_pos = egui::pos2(
+            rect.center().x - sub_galley.size().x * 0.5,
+            title_y + title_galley.size().y + 5.0,
+        );
+        painter.galley(sub_pos, sub_galley, egui::Color32::WHITE);
+    }
+}
+
 fn paint_card_bottom_scrim(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -298,6 +474,7 @@ pub struct GankApp {
     anim_rx: Receiver<(String, Vec<Vec<u8>>)>,
     initial_trimmed: bool,
     was_focused: bool,
+    cached_bg_mesh: Option<(egui::Rect, egui::Mesh)>,
 }
 
 impl Default for GankApp {
@@ -354,6 +531,7 @@ impl Default for GankApp {
             anim_rx,
             initial_trimmed: false,
             was_focused: true,
+            cached_bg_mesh: None,
         };
 
         app.update_cached_stats();
@@ -419,19 +597,6 @@ impl GankApp {
             s.visuals.window_stroke = egui::Stroke::NONE;
             s.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
         });
-
-        // Initialize native WGPU pipeline for Floating Cosmic Dust shader
-        if let Some(render_state) = &cc.wgpu_render_state {
-            let dust_state = crate::ui::aurora_shader::CosmicDustBackgroundRenderState::new(
-                &render_state.device,
-                render_state.target_format,
-            );
-            render_state
-                .renderer
-                .write()
-                .callback_resources
-                .insert(dust_state);
-        }
 
         Self::default()
     }
@@ -618,24 +783,6 @@ impl GankApp {
             self.status_message = Some("Execução disponível no Windows".to_string());
         }
     }
-
-    /// Generates a pleasant distinctive accent color based on title hash for games without cover art.
-    #[allow(dead_code)]
-    fn title_accent_color(title: &str) -> egui::Color32 {
-        let mut hash: u32 = 5381;
-        for b in title.bytes() {
-            hash = ((hash << 5).wrapping_add(hash)).wrapping_add(b as u32);
-        }
-        let colors = [
-            egui::Color32::from_rgb(34, 52, 85),
-            egui::Color32::from_rgb(60, 36, 80),
-            egui::Color32::from_rgb(26, 65, 60),
-            egui::Color32::from_rgb(85, 45, 30),
-            egui::Color32::from_rgb(45, 45, 65),
-            egui::Color32::from_rgb(20, 55, 75),
-        ];
-        colors[(hash as usize) % colors.len()]
-    }
 }
 
 impl eframe::App for GankApp {
@@ -707,18 +854,20 @@ impl eframe::App for GankApp {
             self.titlebar_themed = true;
         }
 
-        // Paint Floating Cosmic Dust on the background layer
+        // Paint static Midnight Velvet + Blue Mesh Gradient on the background layer
         let screen_rect = ctx.screen_rect();
-        let time = self.start_time.elapsed().as_secs_f32();
-        let aspect = screen_rect.width() / screen_rect.height().max(1.0);
-        let callback = eframe::egui_wgpu::Callback::new_paint_callback(
-            screen_rect,
-            crate::ui::aurora_shader::CosmicDustCallback { time, aspect },
-        );
-        ctx.layer_painter(egui::LayerId::background()).add(callback);
+        let needs_rebuild = self
+            .cached_bg_mesh
+            .as_ref()
+            .is_none_or(|(cached_rect, _)| *cached_rect != screen_rect);
+        if needs_rebuild {
+            self.cached_bg_mesh = Some((screen_rect, build_mesh_gradient(screen_rect)));
+        }
+        if let Some((_, mesh)) = &self.cached_bg_mesh {
+            ctx.layer_painter(egui::LayerId::background())
+                .add(egui::Shape::mesh(mesh.clone()));
+        }
 
-        // Frame pacing: smooth VSync rendering when focused, throttled to 15fps when unfocused to spare CPU/GPU
-        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
 
         // Automatic Memory Trimming: Flush cold startup cache after initialization and on focus loss
@@ -730,14 +879,6 @@ impl eframe::App for GankApp {
         if !self.initial_trimmed && self.start_time.elapsed().as_secs_f32() > 2.5 {
             trim_working_set();
             self.initial_trimmed = true;
-        }
-
-        if !is_minimized {
-            if is_focused {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(66));
-            }
         }
 
         // Top Navigation Bar (Transparent, NO separator line)
@@ -1212,43 +1353,11 @@ impl eframe::App for GankApp {
                                                                     .show_loading_spinner(false);
                                                                 img.paint_at(ui, animated_rect);
                                                             } else {
-                                                                let mut bg_color = Self::title_accent_color(&game.title);
-                                                                bg_color = egui::Color32::from_rgba_unmultiplied(
-                                                                    bg_color.r(),
-                                                                    bg_color.g(),
-                                                                    bg_color.b(),
-                                                                    alpha_u8,
-                                                                );
-                                                                ui.painter().rect_filled(
+                                                                paint_placeholder_cover(
+                                                                    ui.painter(),
                                                                     animated_rect,
-                                                                    egui::Rounding::same(8.0),
-                                                                    bg_color,
-                                                                );
-
-                                                                let initials: String = game.title
-                                                                    .split_whitespace()
-                                                                    .filter_map(|w| w.chars().next())
-                                                                    .take(3)
-                                                                    .collect();
-                                                                ui.painter().text(
-                                                                    animated_rect.center() - egui::vec2(0.0, 16.0),
-                                                                    egui::Align2::CENTER_CENTER,
-                                                                    initials.to_uppercase(),
-                                                                    egui::FontId::proportional(40.0),
-                                                                    egui::Color32::from_white_alpha((45.0_f32 * t) as u8),
-                                                                );
-
-                                                                let display_title = if game.title.len() > 32 {
-                                                                    format!("{}...", &game.title[..29])
-                                                                } else {
-                                                                    game.title.clone()
-                                                                };
-                                                                ui.painter().text(
-                                                                    animated_rect.center() + egui::vec2(0.0, 24.0),
-                                                                    egui::Align2::CENTER_CENTER,
-                                                                    display_title,
-                                                                    egui::FontId::proportional(14.0),
-                                                                    egui::Color32::from_white_alpha((220.0_f32 * t) as u8),
+                                                                    game,
+                                                                    t,
                                                                 );
                                                             }
                                                         }
