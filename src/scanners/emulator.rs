@@ -136,17 +136,27 @@ impl EmulatorScanner {
             }
         }
 
-        // 2. Scan standard ROM directories for individual games
-        let rom_directories = Self::get_standard_rom_dirs();
-        for rom_dir in rom_directories {
+        // 2. Scan standard ROM directories and emulator-configured game directories
+        let mut scanned_dirs: HashSet<(PathBuf, bool)> = HashSet::new();
+        for rom_dir in Self::get_standard_rom_dirs() {
             if rom_dir.exists() && rom_dir.is_dir() {
-                Self::scan_rom_directory(
-                    &rom_dir,
-                    &detected_emulators,
-                    &mut seen_ids,
-                    &mut results,
-                );
+                scanned_dirs.insert((rom_dir, false));
             }
+        }
+        for (rom_dir, recursive) in Self::get_emulator_configured_rom_dirs(&detected_emulators) {
+            if rom_dir.exists() && rom_dir.is_dir() {
+                scanned_dirs.insert((rom_dir, recursive));
+            }
+        }
+
+        for (rom_dir, recursive) in scanned_dirs {
+            Self::scan_rom_directory(
+                &rom_dir,
+                recursive,
+                &detected_emulators,
+                &mut seen_ids,
+                &mut results,
+            );
         }
 
         results.sort_by_key(|a| a.title.to_lowercase());
@@ -177,16 +187,195 @@ impl EmulatorScanner {
         None
     }
 
+    /// Returns the user's Documents directories (including OneDrive / Windows Shell Folders).
+    fn get_documents_dirs() -> Vec<PathBuf> {
+        let mut docs = Vec::new();
+
+        #[cfg(target_os = "windows")]
+        {
+            use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+            use winreg::RegKey;
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            if let Ok(key) = hkcu.open_subkey_with_flags(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+                KEY_READ,
+            ) {
+                if let Ok(personal) = key.get_value::<String, _>("Personal") {
+                    let p = PathBuf::from(personal);
+                    if p.exists() && !docs.contains(&p) {
+                        docs.push(p);
+                    }
+                }
+            }
+        }
+
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            for candidate in [p.join("Documents"), p.join("OneDrive").join("Documents")] {
+                if candidate.exists() && !docs.contains(&candidate) {
+                    docs.push(candidate);
+                }
+            }
+        }
+
+        docs
+    }
+
+    /// Reads configured game/ROM directories from installed emulators' config files.
+    fn get_emulator_configured_rom_dirs(
+        emulators: &[(KnownEmulator, PathBuf)],
+    ) -> Vec<(PathBuf, bool)> {
+        let mut dirs = Vec::new();
+        let docs_dirs = Self::get_documents_dirs();
+        let app_data = std::env::var("APPDATA").ok().map(PathBuf::from);
+
+        for (emu, exe_path) in emulators {
+            match emu.id {
+                "pcsx2" => {
+                    let mut ini_candidates = Vec::new();
+                    for docs in &docs_dirs {
+                        ini_candidates.push(docs.join("PCSX2").join("inis").join("PCSX2.ini"));
+                    }
+                    if let Some(ad) = &app_data {
+                        ini_candidates.push(ad.join("PCSX2").join("inis").join("PCSX2.ini"));
+                    }
+                    if let Some(exe_dir) = exe_path.parent() {
+                        ini_candidates.push(exe_dir.join("inis").join("PCSX2.ini"));
+                    }
+                    for ini in ini_candidates {
+                        if ini.exists() {
+                            dirs.extend(Self::parse_qt_gamelist_ini(&ini));
+                        }
+                    }
+                }
+                "duckstation" => {
+                    let mut ini_candidates = Vec::new();
+                    for docs in &docs_dirs {
+                        ini_candidates.push(docs.join("DuckStation").join("settings.ini"));
+                    }
+                    if let Some(ad) = &app_data {
+                        ini_candidates.push(ad.join("DuckStation").join("settings.ini"));
+                    }
+                    if let Some(exe_dir) = exe_path.parent() {
+                        ini_candidates.push(exe_dir.join("settings.ini"));
+                    }
+                    for ini in ini_candidates {
+                        if ini.exists() {
+                            dirs.extend(Self::parse_qt_gamelist_ini(&ini));
+                        }
+                    }
+                }
+                "dolphin" => {
+                    let mut ini_candidates = Vec::new();
+                    for docs in &docs_dirs {
+                        ini_candidates.push(
+                            docs.join("Dolphin Emulator")
+                                .join("Config")
+                                .join("Dolphin.ini"),
+                        );
+                    }
+                    if let Some(ad) = &app_data {
+                        ini_candidates.push(
+                            ad.join("Dolphin Emulator")
+                                .join("Config")
+                                .join("Dolphin.ini"),
+                        );
+                    }
+                    for ini in ini_candidates {
+                        if ini.exists() {
+                            dirs.extend(Self::parse_dolphin_ini(&ini));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        dirs
+    }
+
+    /// Parses `[GameList]` `Paths` and `RecursivePaths` from PCSX2 / DuckStation INI files.
+    fn parse_qt_gamelist_ini(path: &Path) -> Vec<(PathBuf, bool)> {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        let mut in_gamelist = false;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_gamelist = trimmed.eq_ignore_ascii_case("[GameList]");
+                continue;
+            }
+            if !in_gamelist {
+                continue;
+            }
+            if let Some((key, val)) = trimmed.split_once('=') {
+                let key = key.trim();
+                let val = val.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("RecursivePaths") {
+                    result.push((PathBuf::from(val), true));
+                } else if key.eq_ignore_ascii_case("Paths") {
+                    result.push((PathBuf::from(val), false));
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Parses `[General]` `ISOPathN` and `RecursiveISOPaths` from Dolphin.ini.
+    fn parse_dolphin_ini(path: &Path) -> Vec<(PathBuf, bool)> {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        let mut recursive = false;
+        let mut in_general = false;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_general = trimmed.eq_ignore_ascii_case("[General]");
+                continue;
+            }
+            if !in_general {
+                continue;
+            }
+            if let Some((key, val)) = trimmed.split_once('=') {
+                let key = key.trim();
+                let val = val.trim();
+                if key.eq_ignore_ascii_case("RecursiveISOPaths") {
+                    recursive = val.eq_ignore_ascii_case("True");
+                } else if key.starts_with("ISOPath")
+                    && !key.eq_ignore_ascii_case("ISOPaths")
+                    && !val.is_empty()
+                {
+                    paths.push(PathBuf::from(val));
+                }
+            }
+        }
+
+        paths.into_iter().map(|p| (p, recursive)).collect()
+    }
+
     /// Returns standard folders where users typically store ROMs on Windows.
     fn get_standard_rom_dirs() -> Vec<PathBuf> {
         let mut dirs = Vec::new();
+
+        for docs in Self::get_documents_dirs() {
+            dirs.push(docs.join("Roms"));
+        }
 
         if let Ok(profile) = std::env::var("USERPROFILE") {
             let p = PathBuf::from(profile);
             dirs.push(p.join("Roms"));
             dirs.push(p.join("Games").join("Roms"));
             dirs.push(p.join("Emulators").join("Roms"));
-            dirs.push(p.join("Documents").join("Roms"));
         }
 
         for drive in ["C:\\", "D:\\", "E:\\", "F:\\"] {
@@ -200,6 +389,19 @@ impl EmulatorScanner {
     /// Scans a directory for ROM files and matches them with available emulators.
     fn scan_rom_directory(
         dir: &Path,
+        recursive: bool,
+        emulators: &[(KnownEmulator, PathBuf)],
+        seen_ids: &mut HashSet<String>,
+        results: &mut Vec<Game>,
+    ) {
+        let max_depth = if recursive { 5 } else { 1 };
+        Self::scan_rom_directory_depth(dir, 0, max_depth, emulators, seen_ids, results);
+    }
+
+    fn scan_rom_directory_depth(
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
         emulators: &[(KnownEmulator, PathBuf)],
         seen_ids: &mut HashSet<String>,
         results: &mut Vec<Game>,
@@ -211,94 +413,69 @@ impl EmulatorScanner {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    let ext_lower = ext.to_lowercase();
-                    if Self::is_rom_extension(&ext_lower) {
-                        let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                        let title = Self::clean_rom_title(file_stem);
-                        let id = format!(
-                            "rom_{}_{}",
-                            ext_lower,
-                            title.to_lowercase().replace(' ', "_")
-                        );
-
-                        if !seen_ids.contains(&id) && !title.is_empty() {
-                            seen_ids.insert(id.clone());
-
-                            // Find best matching emulator for this extension
-                            let matching_emu = emulators.iter().find(|(emu, _)| {
-                                emu.supported_extensions.contains(&ext_lower.as_str())
-                            });
-
-                            let launch_uri = if let Some((_, exe_path)) = matching_emu {
-                                format!(
-                                    "\"{}\" \"{}\"",
-                                    exe_path.to_string_lossy(),
-                                    path.to_string_lossy()
-                                )
-                            } else {
-                                path.to_string_lossy().to_string()
-                            };
-
-                            let mut game = Game::new(id, title, Platform::Emulator, launch_uri);
-
-                            game.install_dir = path.parent().map(|p| p.to_path_buf());
-                            game.install_size = path.metadata().ok().map(|m| m.len());
-                            results.push(game);
-                        }
-                    }
-                }
-            } else if path.is_dir() {
-                // One level of subfolder recursion (e.g. Roms/PS2, Roms/SNES)
-                if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                    for sub in sub_entries.flatten() {
-                        let sub_path = sub.path();
-                        if sub_path.is_file() {
-                            if let Some(ext) = sub_path.extension().and_then(|e| e.to_str()) {
-                                let ext_lower = ext.to_lowercase();
-                                if Self::is_rom_extension(&ext_lower) {
-                                    let file_stem =
-                                        sub_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                                    let title = Self::clean_rom_title(file_stem);
-                                    let id = format!(
-                                        "rom_{}_{}",
-                                        ext_lower,
-                                        title.to_lowercase().replace(' ', "_")
-                                    );
-
-                                    if !seen_ids.contains(&id) && !title.is_empty() {
-                                        seen_ids.insert(id.clone());
-
-                                        let matching_emu = emulators.iter().find(|(emu, _)| {
-                                            emu.supported_extensions.contains(&ext_lower.as_str())
-                                        });
-
-                                        let launch_uri = if let Some((_, exe_path)) = matching_emu {
-                                            format!(
-                                                "\"{}\" \"{}\"",
-                                                exe_path.to_string_lossy(),
-                                                sub_path.to_string_lossy()
-                                            )
-                                        } else {
-                                            sub_path.to_string_lossy().to_string()
-                                        };
-
-                                        let mut game =
-                                            Game::new(id, title, Platform::Emulator, launch_uri);
-
-                                        game.install_dir =
-                                            sub_path.parent().map(|p| p.to_path_buf());
-                                        game.install_size =
-                                            sub_path.metadata().ok().map(|m| m.len());
-                                        results.push(game);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                Self::try_add_rom_file(&path, emulators, seen_ids, results);
+            } else if path.is_dir() && depth < max_depth {
+                Self::scan_rom_directory_depth(
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    emulators,
+                    seen_ids,
+                    results,
+                );
             }
         }
+    }
+
+    fn try_add_rom_file(
+        path: &Path,
+        emulators: &[(KnownEmulator, PathBuf)],
+        seen_ids: &mut HashSet<String>,
+        results: &mut Vec<Game>,
+    ) {
+        let Some(ext_lower) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_lowercase())
+        else {
+            return;
+        };
+        if !Self::is_rom_extension(&ext_lower) {
+            return;
+        }
+
+        let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let title = Self::clean_rom_title(file_stem);
+        let id = format!(
+            "rom_{}_{}",
+            ext_lower,
+            title.to_lowercase().replace(' ', "_")
+        );
+
+        if seen_ids.contains(&id) || title.is_empty() {
+            return;
+        }
+        seen_ids.insert(id.clone());
+
+        // Find best matching emulator for this extension
+        let matching_emu = emulators
+            .iter()
+            .find(|(emu, _)| emu.supported_extensions.contains(&ext_lower.as_str()));
+
+        let launch_uri = if let Some((_, exe_path)) = matching_emu {
+            format!(
+                "\"{}\" \"{}\"",
+                exe_path.to_string_lossy(),
+                path.to_string_lossy()
+            )
+        } else {
+            path.to_string_lossy().to_string()
+        };
+
+        let mut game = Game::new(id, title, Platform::Emulator, launch_uri);
+        game.install_dir = path.parent().map(|p| p.to_path_buf());
+        game.install_size = path.metadata().ok().map(|m| m.len());
+        results.push(game);
     }
 
     fn is_rom_extension(ext: &str) -> bool {
@@ -356,6 +533,14 @@ mod tests {
     fn test_emulator_scanner_runs_without_panic() {
         let games = EmulatorScanner::scan_installed_games();
         println!("Discovered {} emulator/ROM items", games.len());
+        for g in &games {
+            println!(
+                "- {} (Size: {:?}, Launch: {})",
+                g.title,
+                g.formatted_size(),
+                g.launch_uri
+            );
+        }
     }
 
     #[test]
